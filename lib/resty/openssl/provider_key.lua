@@ -1,9 +1,13 @@
 local ffi = require "ffi"
 local C = ffi.C
+local ffi_gc = ffi.gc
+local ffi_new = ffi.new
 local ffi_str = ffi.string
 
+local evp_macro = require "resty.openssl.include.evp"
 local ctypes = require "resty.openssl.auxiliary.ctypes"
 local ctx_lib = require "resty.openssl.ctx"
+local param_lib = require "resty.openssl.param"
 local format_error = require("resty.openssl.err").format_error
 
 local _M = {}
@@ -27,6 +31,8 @@ function _M.get_parameters(evp_pkey_st)
         param_name = "pub"
       elseif k == "private" or k == "priv_key" then
         param_name = "priv"
+      elseif k == "seed" then
+        param_name = "seed"
       else
         return nil, "provider_key.get_parameters: unknown raw key parameter \"" .. k .. "\""
       end
@@ -57,12 +63,59 @@ function _M.get_parameters(evp_pkey_st)
   }), nil
 end
 
+-- Key types such as ML-DSA and ML-KEM derive their key pair from a seed.
+local function new_key_from_seed(type_name, seed, properties)
+  if type(seed) ~= "string" then
+    return nil, "provider_key.set_parameters: expect a string as \"seed\""
+  end
+
+  local pctx = C.EVP_PKEY_CTX_new_from_name(ctx_lib.get_libctx(), type_name,
+                                            properties)
+  if pctx == nil then
+    return nil, format_error("provider_key.set_parameters: EVP_PKEY_CTX_new_from_name")
+  end
+  ffi_gc(pctx, C.EVP_PKEY_CTX_free)
+
+  -- EVP_PKEY_fromdata_settable resets the operation, so query it before
+  -- EVP_PKEY_fromdata_init
+  local settable = C.EVP_PKEY_fromdata_settable(pctx, evp_macro.EVP_PKEY_KEYPAIR)
+  local schema = {}
+  if settable ~= nil then
+    param_lib.parse_params_schema(settable, schema)
+  end
+  if not schema.seed then
+    C.ERR_clear_error()
+    return nil, "provider_key.set_parameters: the linked OpenSSL library " ..
+                "doesn't support seed for " .. type_name .. " key"
+  end
+
+  if C.EVP_PKEY_fromdata_init(pctx) ~= 1 then
+    return nil, format_error("provider_key.set_parameters: EVP_PKEY_fromdata_init")
+  end
+
+  local params_t = { seed = seed }
+  local params, err = param_lib.construct(params_t, nil, schema)
+  if not params then
+    return nil, "provider_key.set_parameters: " .. err
+  end
+
+  local key = ffi_new("EVP_PKEY*[1]")
+  if C.EVP_PKEY_fromdata(pctx, key, evp_macro.EVP_PKEY_KEYPAIR, params) ~= 1 then
+    return nil, format_error("provider_key.set_parameters: EVP_PKEY_fromdata")
+  end
+  return key[0]
+end
+
 function _M.set_parameters(_, evp_pkey_st, opts, type_name, properties)
   if type_name == nil then
     type_name = get_type_name(evp_pkey_st)
     if type_name == nil then
       return nil, "provider_key.set_parameters: cannot get key type name"
     end
+  end
+
+  if opts.seed ~= nil then
+    return new_key_from_seed(type_name, opts.seed, properties)
   end
 
   local key

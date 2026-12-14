@@ -133,6 +133,13 @@ if OPENSSL_3_UP then
     const OSSL_PROVIDER *EVP_PKEY_get0_provider(const EVP_PKEY *key);
     // const OSSL_PROVIDER *EVP_PKEY_CTX_get0_provider(const EVP_PKEY_CTX *ctx);
 
+    EVP_KEYMGMT *EVP_KEYMGMT_fetch(OSSL_LIB_CTX *ctx, const char *algorithm,
+                                   const char *properties);
+    void EVP_KEYMGMT_free(EVP_KEYMGMT *keymgmt);
+
+    const OSSL_PARAM *EVP_PKEY_CTX_settable_params(const EVP_PKEY_CTX *ctx);
+    int EVP_PKEY_CTX_set_params(EVP_PKEY_CTX *ctx, const OSSL_PARAM *params);
+
     const OSSL_PARAM *EVP_PKEY_settable_params(const EVP_PKEY *pkey);
     int EVP_PKEY_set_params(EVP_PKEY *pkey, OSSL_PARAM params[]);
     int EVP_PKEY_get_params(EVP_PKEY *ctx, OSSL_PARAM params[]);

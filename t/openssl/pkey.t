@@ -2475,3 +2475,374 @@ true
 true
 --- no_error_log
 [error]
+
+
+
+=== TEST 62: ML-DSA: explicit error when the linked OpenSSL lacks ML-DSA
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local version = require("resty.openssl.version")
+            local pkey = require("resty.openssl.pkey")
+            local seed = string.rep("\1", 32)
+
+            -- a property query no provider satisfies makes ML-DSA unavailable
+            -- on every OpenSSL version
+            local _, err = pkey.new({
+                type = "ML-DSA-44",
+                properties = "provider=nonexistent",
+            })
+            ngx.say(err)
+            _, err = pkey.new({
+                type = "ML-DSA-87",
+                properties = "provider=nonexistent",
+                params = { seed = seed },
+            })
+            ngx.say(err)
+
+            local key
+            key, err = pkey.new({ type = "ml-dsa-65" })
+            if version.version_num < 0x30500000 then
+                ngx.say(err == "pkey.new:new_key: the linked OpenSSL library doesn't support ml-dsa-65 key")
+            else
+                ngx.say(key ~= nil)
+            end
+        }
+    }
+--- request
+    GET /t
+--- response_body
+pkey.new:new_key: the linked OpenSSL library doesn't support ML-DSA-44 key
+pkey.new:new_key: the linked OpenSSL library doesn't support ML-DSA-87 key
+true
+--- no_error_log
+[error]
+
+
+
+=== TEST 63: ML-DSA: signature options are rejected where unsupported
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local pkey = require("resty.openssl.pkey")
+            local rsa = myassert(pkey.new({ type = "RSA", bits = 1024 }))
+
+            local _, err = rsa:sign("x", nil, nil, { context_string = "foo" })
+            ngx.say(err:match('^(.-"context_string")'))
+            _, err = rsa:sign("x", nil, nil, { deterministic = true })
+            ngx.say(err:match('^(.-"deterministic")'))
+            _, err = rsa:verify("x", "x", nil, nil, { mu = true })
+            ngx.say(err:match('^(.-"mu")'))
+
+            _, err = rsa:sign("x", nil, nil, { context_string = 1 })
+            ngx.say(err)
+            _, err = rsa:sign("x", nil, nil, { deterministic = "yes" })
+            ngx.say(err)
+            _, err = rsa:verify("x", "x", nil, nil, { mu = 1 })
+            ngx.say(err)
+        }
+    }
+--- request
+    GET /t
+--- response_body
+pkey:sign_verify_prepare: the linked OpenSSL library doesn't support "context_string"
+pkey:sign_verify_prepare: the linked OpenSSL library doesn't support "deterministic"
+pkey:sign_verify_prepare: the linked OpenSSL library doesn't support "mu"
+pkey:sign_verify_prepare: expect a string as "context_string"
+pkey:sign_verify_prepare: expect a boolean as "deterministic"
+pkey:sign_verify_prepare: expect a boolean as "mu"
+--- no_error_log
+[error]
+
+
+
+=== TEST 64: ML-DSA: compose from seed and export seed
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local version = require("resty.openssl.version")
+            if version.version_num < 0x30500000 then
+                ngx.say("bc7f72c940225e3998067ebef1d7cd2cad938de8f70b34c515a81d9efacac204")
+                ngx.say("true\ntrue\n2560\ntrue\ntrue\ntrue\ntrue\nnil false\ntrue\n32\ntrue")
+                ngx.say("pkey.new:new_key: provider_key.set_parameters: expect a string as \"seed\"")
+                ngx.say("pkey.new:new_key: provider_key.set_parameters: EVP_PKEY_fromdata")
+                ngx.say("pkey.new:new_key: provider_key.set_parameters: the linked OpenSSL library doesn't support seed for SLH-DSA-SHA2-128s key")
+                ngx.exit(0)
+            end
+
+            local pkey = require("resty.openssl.pkey")
+            local digest = require("resty.openssl.digest")
+            local to_hex = require("resty.string").to_hex
+            local seed = string.rep("\1", 32)
+
+            -- same key as `openssl genpkey -algorithm ML-DSA-44 -pkeyopt hexseed:0101..01`
+            local key = myassert(pkey.new({ type = "ML-DSA-44", params = { seed = seed } }))
+            local params = myassert(key:get_parameters())
+            ngx.say(to_hex(myassert(digest.new("sha256")):final(params.public)))
+            ngx.say(params.seed == seed)
+            ngx.say(myassert(key:is_private()))
+            ngx.say(#params.private)
+
+            local again = myassert(pkey.new({ type = "ML-DSA-44", params = { seed = seed } }))
+            ngx.say(again:get_parameters().public == params.public)
+            ngx.say(again:get_parameters().private == params.private)
+
+            -- the seed survives a PEM round trip of the private key
+            local reloaded = myassert(pkey.new(myassert(key:to_PEM("private"))))
+            ngx.say(reloaded:get_parameters().seed == seed)
+
+            -- set_parameters replaces the key with the one derived from the seed
+            local other = myassert(pkey.new({ type = "ML-DSA-44" }))
+            myassert(other:set_parameters({ seed = seed }))
+            ngx.say(other:get_parameters().public == params.public)
+
+            -- a public key has no seed
+            local pub = myassert(pkey.new(myassert(key:to_PEM("public"))))
+            ngx.say(pub:get_parameters().seed, " ", pub:is_private())
+
+            -- the seed is the one generated with the key
+            local generated = myassert(pkey.new({ type = "ML-DSA-65" }))
+            local generated_seed = generated:get_parameters().seed
+            local derived = myassert(pkey.new({
+                type = "ML-DSA-65", params = { seed = generated_seed },
+            }))
+            ngx.say(derived:get_parameters().public == generated:get_parameters().public)
+            ngx.say(#generated_seed)
+
+            -- other seeded key types use the same parameter
+            local kem_seed = string.rep("\2", 64)
+            local kem = myassert(pkey.new({ type = "ML-KEM-512", params = { seed = kem_seed } }))
+            ngx.say(kem:get_parameters().seed == kem_seed)
+
+            local _, err = pkey.new({ type = "ML-DSA-44", params = { seed = 1 } })
+            ngx.say(err)
+            _, err = pkey.new({ type = "ML-DSA-44", params = { seed = "short" } })
+            ngx.say(err:match("^(.-): error:"))
+            _, err = pkey.new({ type = "SLH-DSA-SHA2-128s", params = { seed = seed } })
+            ngx.say(err)
+        }
+    }
+--- request
+    GET /t
+--- response_body
+bc7f72c940225e3998067ebef1d7cd2cad938de8f70b34c515a81d9efacac204
+true
+true
+2560
+true
+true
+true
+true
+nil false
+true
+32
+true
+pkey.new:new_key: provider_key.set_parameters: expect a string as "seed"
+pkey.new:new_key: provider_key.set_parameters: EVP_PKEY_fromdata
+pkey.new:new_key: provider_key.set_parameters: the linked OpenSSL library doesn't support seed for SLH-DSA-SHA2-128s key
+--- no_error_log
+[error]
+
+
+
+=== TEST 65: ML-DSA: deterministic and context string signatures
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local version = require("resty.openssl.version")
+            if version.version_num < 0x30500000 then
+                ngx.say("07e44743a15a15dad184477fe594df045601a677e869d20e069355b9cd658240")
+                ngx.say("6fb939618987c07d56fea2462e452a468f916033e5949a857c127837d16552db")
+                ngx.say("true\ntrue\ntrue\nfalse\nfalse\ntrue\nfalse\n7856")
+                ngx.exit(0)
+            end
+
+            local pkey = require("resty.openssl.pkey")
+            local digest = require("resty.openssl.digest")
+            local to_hex = require("resty.string").to_hex
+            local function sha256(s)
+                return to_hex(myassert(digest.new("sha256")):final(s))
+            end
+
+            local key = myassert(pkey.new({
+                type = "ML-DSA-44", params = { seed = string.rep("\1", 32) },
+            }))
+            local pub = myassert(pkey.new(myassert(key:to_PEM("public"))))
+
+            -- match `openssl pkeyutl -sign -rawin -pkeyopt deterministic:1
+            -- [-pkeyopt context-string:foo]` with the same key
+            local sig = myassert(key:sign("msg", nil, nil, { deterministic = true }))
+            ngx.say(sha256(sig))
+            local ctx_sig = myassert(key:sign("msg", nil, nil, {
+                deterministic = true, context_string = "foo",
+            }))
+            ngx.say(sha256(ctx_sig))
+
+            ngx.say(myassert(key:sign("msg", nil, nil, { deterministic = true })) == sig)
+            -- signatures are hedged by default
+            ngx.say(myassert(key:sign("msg")) ~= sig)
+
+            ngx.say(myassert(pub:verify(ctx_sig, "msg", nil, nil, { context_string = "foo" })) == true)
+            ngx.say((pub:verify(ctx_sig, "msg", nil, nil, { context_string = "bar" })))
+            ngx.say((pub:verify(ctx_sig, "msg")))
+
+            -- context strings are byte strings
+            local bin_ctx = "a\0b"
+            local bin_sig = myassert(key:sign("msg", nil, nil, { context_string = bin_ctx }))
+            ngx.say(myassert(pub:verify(bin_sig, "msg", nil, nil, { context_string = bin_ctx })) == true)
+            ngx.say((pub:verify(bin_sig, "msg", nil, nil, { context_string = "a" })))
+
+            -- other algorithms take the options they implement
+            local slh = myassert(pkey.new({ type = "SLH-DSA-SHA2-128s" }))
+            ngx.say(#myassert(slh:sign("msg", nil, nil, {
+                deterministic = true, context_string = "foo",
+            })))
+        }
+    }
+--- request
+    GET /t
+--- response_body
+07e44743a15a15dad184477fe594df045601a677e869d20e069355b9cd658240
+6fb939618987c07d56fea2462e452a468f916033e5949a857c127837d16552db
+true
+true
+true
+false
+false
+true
+false
+7856
+--- no_error_log
+[error]
+
+
+
+=== TEST 66: ML-DSA: sign and verify an external mu
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local version = require("resty.openssl.version")
+            if version.version_num < 0x30500000 then
+                ngx.say("true\ntrue\ntrue\nfalse\ntrue")
+                ngx.say("pkey:sign_verify_prepare: the linked OpenSSL library doesn't support \"mu\" for SLH-DSA-SHA2-128s signatures")
+                ngx.exit(0)
+            end
+
+            local pkey = require("resty.openssl.pkey")
+            local key = myassert(pkey.new({
+                type = "ML-DSA-44", params = { seed = string.rep("\1", 32) },
+            }))
+            local pub = myassert(pkey.new(myassert(key:to_PEM("public"))))
+
+            -- mu = SHAKE256(SHAKE256(pub, 64) || 0x00 || len(ctx) || ctx || "msg", 64)
+            local mu = ngx.decode_base64("qtaQzjEpY/zW3JxaBdJlY+AzYFcDvKRzZ09uwjAlv5k+3DPZ1CGbXRXz4sTyj/bDC6LktzwZsMitxYT5Jhk2jA==")
+            local ctx_mu = ngx.decode_base64("9EJEZbgHSLm90hmvYHnVO1sF91iT4BCBTTdSt379mKt6YX00ZRyuPSZppU6QGpjWMECHsGX2l2p29FAkITJr5Q==")
+
+            local sig = myassert(key:sign("msg", nil, nil, { deterministic = true }))
+            ngx.say(myassert(key:sign(mu, nil, nil, { deterministic = true, mu = true })) == sig)
+            local ctx_sig = myassert(key:sign("msg", nil, nil, {
+                deterministic = true, context_string = "foo",
+            }))
+            ngx.say(myassert(key:sign(ctx_mu, nil, nil, { deterministic = true, mu = true })) == ctx_sig)
+
+            ngx.say(myassert(pub:verify(sig, mu, nil, nil, { mu = true })) == true)
+            ngx.say((pub:verify(sig, ctx_mu, nil, nil, { mu = true })))
+            ngx.say(myassert(pub:verify(myassert(key:sign(mu, nil, nil, { mu = true })), "msg")) == true)
+
+            local slh = myassert(pkey.new({ type = "SLH-DSA-SHA2-128s" }))
+            local _, err = slh:sign(mu, nil, nil, { mu = true })
+            ngx.say(err)
+        }
+    }
+--- request
+    GET /t
+--- response_body
+true
+true
+true
+false
+true
+pkey:sign_verify_prepare: the linked OpenSSL library doesn't support "mu" for SLH-DSA-SHA2-128s signatures
+--- no_error_log
+[error]
+
+
+
+=== TEST 67: ML-KEM: explicit error when the linked OpenSSL lacks ML-KEM
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            local version = require("resty.openssl.version")
+            local pkey = require("resty.openssl.pkey")
+
+            -- a property query no provider satisfies makes ML-KEM unavailable
+            -- on every OpenSSL version
+            local unavailable = "provider=nonexistent"
+            local _, err = pkey.new({ type = "ML-KEM-768", properties = unavailable })
+            ngx.say(err)
+            _, err = pkey.new({
+                type = "ML-KEM-512",
+                properties = unavailable,
+                params = { seed = string.rep("\2", 64) },
+            })
+            ngx.say(err)
+            _, err = pkey.new({ type = "X25519MLKEM768", properties = unavailable })
+            ngx.say(err)
+            _, err = pkey.new({ type = "SecP256r1MLKEM768", properties = unavailable })
+            ngx.say(err)
+
+            local key
+            key, err = pkey.new({ type = "ml-kem-1024" })
+            if version.version_num < 0x30500000 then
+                ngx.say(err == "pkey.new:new_key: the linked OpenSSL library doesn't support ml-kem-1024 key")
+            else
+                ngx.say(key ~= nil)
+            end
+        }
+    }
+--- request
+    GET /t
+--- response_body
+pkey.new:new_key: the linked OpenSSL library doesn't support ML-KEM-768 key
+pkey.new:new_key: the linked OpenSSL library doesn't support ML-KEM-512 key
+pkey.new:new_key: the linked OpenSSL library doesn't support X25519MLKEM768 key
+pkey.new:new_key: the linked OpenSSL library doesn't support SecP256r1MLKEM768 key
+true
+--- no_error_log
+[error]
+
+
+
+=== TEST 68: KEM: encapsulate and decapsulate need OpenSSL 3
+--- http_config eval: $::HttpConfig
+--- config
+    location =/t {
+        content_by_lua_block {
+            if require("resty.openssl.version").OPENSSL_3_UP then
+                ngx.say("pkey:encapsulate: the linked OpenSSL library doesn't support key encapsulation")
+                ngx.say("pkey:decapsulate: the linked OpenSSL library doesn't support key encapsulation")
+                ngx.exit(0)
+            end
+
+            local key = myassert(require("resty.openssl.pkey").new({
+                type = "RSA", bits = 1024,
+            }))
+            local _, err = key:encapsulate()
+            ngx.say(err)
+            _, err = key:decapsulate("x")
+            ngx.say(err)
+        }
+    }
+--- request
+    GET /t
+--- response_body
+pkey:encapsulate: the linked OpenSSL library doesn't support key encapsulation
+pkey:decapsulate: the linked OpenSSL library doesn't support key encapsulation
+--- no_error_log
+[error]

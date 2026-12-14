@@ -949,6 +949,14 @@ local slh_dsa = assert(pkey.new({ type = "SLH-DSA-SHA2-128s" }))
 `config.properties` may be used to select a provider implementation for these
 provider-native key types.
 
+When the linked OpenSSL library, or the provider selected by
+`config.properties`, doesn't implement the requested post-quantum key type,
+requesting it returns the error
+`the linked OpenSSL library doesn't support ML-DSA-44 key`. This applies to
+`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `ML-KEM-512`, `ML-KEM-768`,
+`ML-KEM-1024` and the TLS hybrid KEMs `X25519MLKEM768`, `X448MLKEM1024`,
+`SecP256r1MLKEM768` and `SecP384r1MLKEM1024`.
+
 It's also possible to pass a PEM-encoded EC or DH parameters to `config.param` for key generation:
 
 For SM2, `config.param` must contain a named-curve SM2 EC parameters block.
@@ -965,7 +973,7 @@ local dhparam = pkey.paramgen({
 local key, err = pkey.new({
   type = 'DH',
   param = dhparam,
-}) 
+})
 ```
 
 It's also possible to pass raw pkeyopt control strings in `config` table as used in the `genpkey` CLI program.
@@ -1013,6 +1021,19 @@ local p_384, err = assert(require("resty.openssl.pkey").new({
 }))
 ```
 
+An ML-DSA key can be composed from its 32 byte FIPS 204 seed, which derives
+both the private and the public key. ML-KEM keys take their 64 byte seed the
+same way.
+
+```lua
+local ml_dsa, err = require("resty.openssl.pkey").new({
+    type = "ML-DSA-65",
+    params = {
+        seed = seed, -- 32 bytes
+    }
+})
+```
+
 [Back to TOC](#table-of-contents)
 
 ### pkey.istype
@@ -1050,7 +1071,7 @@ Possible values for `group` are:
 - [RFC5114](https://tools.ietf.org/html/rfc5114#section-2) `"dh_1024_160"`, `"dh_2048_224"`, `"dh_2048_256"`
 - [RFC3526](https://tools.ietf.org/html/rfc3526#page-3) `"modp_1536"`, `"modp_2048"`,
 `"modp_3072"`, `"modp_4096"`, `"modp_6144"`, `"modp_8192"`
-  
+
 ```lua
 local pem, err = pkey.paramgen({
   type = 'EC',
@@ -1095,6 +1116,9 @@ For ECX keys and, separately, OpenSSL 3 provider-native keys such as ML-KEM,
 ML-DSA, SLH-DSA and ML-KEM TLS hybrid keys, the table exposes binary `public`
 and `private` fields when the provider permits those components to be
 exported. Some providers intentionally do not export a private component.
+ML-DSA and ML-KEM keys also expose the binary `seed` they were derived from,
+when the key still holds it; it's `nil` for a public key or a key that was
+loaded without its seed.
 
 [Back to TOC](#table-of-contents)
 
@@ -1168,6 +1192,17 @@ Parameters for Curve25519 and Curve448 keys:
 -----------|-------------|-----
 private | raw private key represented as bytes | string
 public | raw public key represented as bytes | string
+
+Parameters for ML-DSA and ML-KEM keys (OpenSSL 3.5+):
+
+ Parameter | Description | Type
+-----------|-------------|-----
+seed | seed the key pair is derived from, 32 bytes for ML-DSA and 64 bytes for ML-KEM | string
+private | raw private key represented as bytes | string
+public | raw public key represented as bytes | string
+
+When `seed` is set, the key pair is derived from it and `private` and `public`
+are ignored. Setting `seed` on a key type that doesn't use one returns an error.
 
 [Back to TOC](#table-of-contents)
 
@@ -1289,8 +1324,33 @@ This is useful for example to send the signature as JWS.
   mgf1_md, -- For PSS and OAEP padding sets the MGF1 digest. If the MGF1 digest is not explicitly set in PSS mode then the signing digest is used.
   oaep_md, -- The digest used for the OAEP hash function. If not explicitly set then SHA1 is used.
   distid, -- SM2 sign/verify only. Defaults to the GM/T 0009-2012 value "1234567812345678".
+  context_string, -- ML-DSA and SLH-DSA only. The FIPS 204/205 context string, a byte string of at most 255 bytes.
+  deterministic, -- ML-DSA and SLH-DSA sign only. When true, signs without fresh randomness.
+  mu, -- ML-DSA only. When true, the message is the 64 byte external mu (FIPS 204 Algorithm 7, line 6) instead of the message itself.
 }
 ```
+
+ML-DSA signatures are randomized ("hedged") by default. `context_string`
+must be the same when signing and verifying; omitting it uses the empty context
+string. With `mu = true`, the caller has already computed
+`mu = SHAKE256(SHAKE256(public_key, 64) || 0x00 || len(context) || context || message, 64)`,
+so `context_string` doesn't apply.
+
+```lua
+local pk = require("resty.openssl.pkey").new({ type = "ML-DSA-65" })
+local signature, err = pk:sign("message", nil, nil, {
+  context_string = "my-protocol-v1",
+})
+local ok, err = pk:verify(signature, "message", nil, nil, {
+  context_string = "my-protocol-v1",
+})
+```
+
+`context_string`, `deterministic` and `mu` require OpenSSL 3.0 or later and a
+key type whose signature implementation accepts them. Otherwise, signing and
+verifying return an error such as
+`the linked OpenSSL library doesn't support "context_string" for RSA signatures`
+instead of ignoring the option.
 
 OpenSSL versions do not consistently choose the same implicit SM2 ID. Set
 `opts.distid` explicitly on both sides when interoperating with another
@@ -1515,7 +1575,9 @@ Performs a KEM encapsulation using a public key. On success, it returns the
 encapsulated key followed by the generated shared secret. `properties` is an
 optional OpenSSL property query used when creating the operation context.
 
-This method requires OpenSSL 3.0 or later. ML-KEM and the ML-KEM TLS hybrid key
+This method requires OpenSSL 3.0 or later; on OpenSSL 1.1.1 it returns the error
+`pkey:encapsulate: the linked OpenSSL library doesn't support key encapsulation`.
+ML-KEM and the ML-KEM TLS hybrid key
 types require OpenSSL 3.5 or later. OpenSSL also implements RSA RSASVE and
 EC/X25519/X448 DHKEM; this wrapper uses their defaults available in OpenSSL
 3.5 or later.
@@ -1530,7 +1592,9 @@ Decapsulates `wrapped_key` using a private KEM key and returns the shared
 secret. `properties` has the same meaning as in
 [pkey:encapsulate](#pkeyencapsulate).
 
-This method requires OpenSSL 3.0 or later. ML-KEM and the ML-KEM TLS hybrid key
+This method requires OpenSSL 3.0 or later; on OpenSSL 1.1.1 it returns the error
+`pkey:decapsulate: the linked OpenSSL library doesn't support key encapsulation`.
+ML-KEM and the ML-KEM TLS hybrid key
 types require OpenSSL 3.5 or later. RSA, EC, X25519 and X448 have the same
 version considerations described for [pkey:encapsulate](#pkeyencapsulate).
 
@@ -2947,7 +3011,7 @@ Returns `nil` if the extension is not found.
 
 **syntax**: *ok, err = x509:sign(pkey, digest?)*
 
-Sign the certificate using the private key specified by `pkey`, which must be a 
+Sign the certificate using the private key specified by `pkey`, which must be a
 [resty.openssl.pkey](#restyopensslpkey) that stores a private key. Optionally accepts a `digest` parameter to set digest method, which must be a [resty.openssl.digest](#restyopenssldigest) instance.
 Returns a boolean indicating whether signing succeeded, and an error if any.
 
@@ -3156,7 +3220,7 @@ Set critical flag of the X.509 `extension` matching the given [NID] to csr.
 
 **syntax**: *ok, err = csr:sign(pkey, digest?)*
 
-Sign the certificate request using the private key specified by `pkey`, which must be a 
+Sign the certificate request using the private key specified by `pkey`, which must be a
 [resty.openssl.pkey](#restyopensslpkey) that stores a private key. Optionally accepts a `digest` parameter to set digest method, which must be a [resty.openssl.digest](#restyopenssldigest) instance.
 Returns a boolean indicating whether signing succeeded, and an error if any.
 

@@ -52,7 +52,7 @@ ffi.cdef(
   typedef struct ec_point_st EC_POINT;
   typedef struct ec_group_st EC_GROUP;
   typedef struct rsa_meth_st RSA_METHOD;
-  // typedef struct evp_keymgmt_st EVP_KEYMGMT;
+  typedef struct evp_keymgmt_st EVP_KEYMGMT;
   // typedef struct crypto_ex_data_st CRYPTO_EX_DATA;
   // typedef struct bn_mont_ctx_st BN_MONT_CTX;
   // typedef struct bn_blinding_st BN_BLINDING;

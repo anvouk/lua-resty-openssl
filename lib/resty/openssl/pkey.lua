@@ -31,6 +31,7 @@ local log_debug = require "resty.openssl.auxiliary.compat".log_debug
 
 local OPENSSL_3_UP = require("resty.openssl.version").OPENSSL_3_UP
 local provider_key_lib = OPENSSL_3_UP and require "resty.openssl.provider_key"
+local param_lib = OPENSSL_3_UP and require "resty.openssl.param"
 
 local ptr_of_uint = ctypes.ptr_of_uint
 local ptr_of_size_t = ctypes.ptr_of_size_t
@@ -53,6 +54,38 @@ local legacy_type_nids = {
   DSA = C.OBJ_txt2nid("DSA"),
   SM2 = C.OBJ_txt2nid("SM2"),
 }
+
+-- Post-quantum key types: ML-DSA (FIPS 204), ML-KEM (FIPS 203) and the TLS
+-- hybrid KEMs built on ML-KEM. OpenSSL provides them since 3.5, unless they
+-- are disabled at build time or not offered by the selected provider.
+local pq_key_types = {
+  ["ML-DSA-44"] = true,
+  ["ML-DSA-65"] = true,
+  ["ML-DSA-87"] = true,
+  ["ML-KEM-512"] = true,
+  ["ML-KEM-768"] = true,
+  ["ML-KEM-1024"] = true,
+  ["X25519MLKEM768"] = true,
+  ["X448MLKEM1024"] = true,
+  ["SECP256R1MLKEM768"] = true,
+  ["SECP384R1MLKEM1024"] = true,
+}
+
+local function check_pq_key_support(typ, properties)
+  if not pq_key_types[string.upper(typ)] then
+    return true
+  end
+
+  if OPENSSL_3_UP then
+    local keymgmt = C.EVP_KEYMGMT_fetch(ctx_lib.get_libctx(), typ, properties)
+    if keymgmt ~= nil then
+      C.EVP_KEYMGMT_free(keymgmt)
+      return true
+    end
+    C.ERR_clear_error()
+  end
+  return nil, "the linked OpenSSL library doesn't support " .. typ .. " key"
+end
 
 local legacy_nids = {}
 for _, nid in pairs(legacy_type_nids) do
@@ -257,6 +290,73 @@ local function _pctx_ctrl_str(pctx, opts)
   return true
 end
 
+-- Signature parameters of provider-native algorithms such as ML-DSA, keyed
+-- by their name in opts.
+local signature_params = {
+  context_string = "context-string",
+  deterministic = "deterministic",
+  mu = "mu",
+}
+
+local function _pctx_set_signature_params(pctx, evp_pkey, opts)
+  if not opts then
+    return true
+  end
+
+  local params_t
+  for opt, name in pairs(signature_params) do
+    local v = opts[opt]
+    if v ~= nil then
+      if opt == "context_string" then
+        if type(v) ~= "string" then
+          return nil, "expect a string as \"" .. opt .. "\""
+        end
+      elseif type(v) == "boolean" then
+        v = v and 1 or 0
+      else
+        return nil, "expect a boolean as \"" .. opt .. "\""
+      end
+
+      if not OPENSSL_3_UP then
+        return nil, "the linked OpenSSL library doesn't support \"" .. opt .. "\""
+      end
+
+      params_t = params_t or {}
+      params_t[name] = v
+    end
+  end
+
+  if not params_t then
+    return true
+  end
+
+  -- providers ignore parameters they don't know, so check each one against
+  -- what the signature implementation accepts instead of silently dropping it
+  local schema = {}
+  local settable = C.EVP_PKEY_CTX_settable_params(pctx)
+  if settable ~= nil then
+    param_lib.parse_params_schema(settable, schema)
+  end
+  for opt, name in pairs(signature_params) do
+    if params_t[name] ~= nil and not schema[name] then
+      local type_name = C.EVP_PKEY_get0_type_name(evp_pkey)
+      return nil, "the linked OpenSSL library doesn't support \"" .. opt ..
+                  "\" for " .. (type_name ~= nil and ffi_str(type_name) or "this") ..
+                  " signatures"
+    end
+  end
+
+  local params, err = param_lib.construct(params_t, nil, schema)
+  if not params then
+    return nil, err
+  end
+
+  if C.EVP_PKEY_CTX_set_params(pctx, params) ~= 1 then
+    return nil, format_error("EVP_PKEY_CTX_set_params")
+  end
+  return true
+end
+
 
 local function generate_param(key_type, config)
   if key_type == evp_macro.EVP_PKEY_DH then
@@ -360,6 +460,10 @@ local load_param_funcs = {
 
 local function generate_key(config)
   local typ = config.type or 'RSA'
+  local ok, err = check_pq_key_support(typ, config.properties)
+  if not ok then
+    return nil, err
+  end
   if typ == "EC" and is_sm2_curve(config.curve) then
     -- Asking for the SM2 curve is asking for an SM2 key; the EC keygen
     -- routines do not select the SM2 keymgmt on their own.
@@ -495,7 +599,7 @@ local function generate_key(config)
     end
   end
 
-  local ok, err = _pctx_ctrl_str(pctx, config)
+  ok, err = _pctx_ctrl_str(pctx, config)
   if not ok then
     return nil, "pkey:generate_key: " .. err
   end
@@ -511,6 +615,11 @@ end
 local function compose_key(config)
   local typ = config.type or 'RSA'
   local key_type
+
+  local ok, err = check_pq_key_support(typ, config.properties)
+  if not ok then
+    return nil, err
+  end
 
   if typ == "RSA" then
     key_type = evp_macro.EVP_PKEY_RSA
@@ -540,7 +649,7 @@ local function compose_key(config)
     end
   end
 
-  local key, err, key_free, _
+  local key, key_free, _
 
   if key_type == evp_macro.EVP_PKEY_EC then
     key = C.EC_KEY_new()
@@ -817,7 +926,6 @@ function _M:get_provider_name()
 end
 
 if OPENSSL_3_UP then
-  local param_lib = require "resty.openssl.param"
   _M.settable_params, _M.set_params, _M.gettable_params, _M.get_param = param_lib.get_params_func("EVP_PKEY", "key_type")
 end
 
@@ -1130,6 +1238,11 @@ local function sign_verify_prepare(self, fint, md_alg, padding, opts)
     end
   end
 
+  local ok, err = _pctx_set_signature_params(ppkey_ctx[0], self.ctx, opts)
+  if not ok then
+    return nil, "pkey:sign_verify_prepare: " .. err
+  end
+
   return md_ctx, nil, pre_pctx
 end
 
@@ -1321,6 +1434,14 @@ if OPENSSL_3_UP then
       return nil, format_error("pkey:decapsulate: EVP_PKEY_decapsulate", code)
     end
     return ffi_str(secret, secret_len[0])
+  end
+else
+  function _M:encapsulate()
+    return nil, "pkey:encapsulate: the linked OpenSSL library doesn't support key encapsulation"
+  end
+
+  function _M:decapsulate()
+    return nil, "pkey:decapsulate: the linked OpenSSL library doesn't support key encapsulation"
   end
 end
 
